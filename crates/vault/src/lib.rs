@@ -1,0 +1,1 @@
+//! Protocol-native vault primitive.
