@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/bin/openhl",
+  "bin/openhl",
   "crates/types",
   "crates/codec",
   "crates/clob",
