@@ -8,7 +8,15 @@ repository = {workspace = true}
 authors = {workspace = true}
 
 [dependencies]
+openhl-types = {workspace = true}
+openhl-consensus = {workspace = true}
 serde = {workspace = true}
+async-trait = {workspace = true}
+alloy-primitives = {workspace = true}
+alloy-consensus = {workspace = true}
+
+[dev-dependencies]
+tokio = {workspace = true}
 
 [lints]
 workspace = true
