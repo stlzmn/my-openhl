@@ -3,7 +3,6 @@ resolver = "3"
 members = [
   "bin/openhl",
   "crates/types",
-  "crates/codec",
   "crates/clob",
   "crates/oracle",
   "crates/funding",
