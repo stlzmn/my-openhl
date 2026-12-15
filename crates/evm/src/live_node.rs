@@ -2,20 +2,27 @@
 //!
 
 use alloy_consensus::Header;
+use alloy_primitives::bytes::buf::Chain;
 use alloy_primitives::{Address, B256};
 use async_trait::async_trait;
 use openhl_consensus::bridge::{BridgeError, ConsensusBridge};
 use openhl_types::{BlockHash, ExecutedBlock, PayloadAttrs, PayloadId, PayloadStatus};
+use reth_chainspec::{ChainSpec, EthChainSpec};
+use reth_consensus::HeaderValidator;
+use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_node_builder::Block;
 use reth_node_core::primitives::constants::gas_units;
-use reth_provider::BlockNumReader;
-use reth_storage_api::BlockReader;
+use reth_primitives_traits::SealedHeader;
+use reth_storage_api::{BlockNumReader, HeaderProvider};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub struct LiveRethEvmBridge<P> {
     provider: P,
+    chain_spec: Arc<ChainSpec>,
+    validator: EthBeaconConsensus<ChainSpec>,
     state: Mutex<State>,
 }
 
@@ -29,18 +36,26 @@ struct State {
 
 impl<P> LiveRethEvmBridge<P> {
     #[must_use]
-    pub fn new(provider: P) -> Self {
+    pub fn new(provider: P, chain_spec: Arc<ChainSpec>) -> Self {
+        let validator = EthBeaconConsensus::new(Arc::clone(&chain_spec));
         Self {
             provider,
+            chain_spec,
+            validator,
             state: Mutex::new(State::default()),
         }
+    }
+
+    #[must_use]
+    pub fn chain_spec(&self) -> &Arc<ChainSpec> {
+        &self.chain_spec
     }
 }
 
 #[async_trait]
 impl<P> ConsensusBridge for LiveRethEvmBridge<P>
 where
-    P: BlockNumReader + Clone + Sync + 'static,
+    P: BlockNumReader + HeaderProvider<Header = Header> + Clone + Sync + 'static,
 {
     async fn build_payload(
         &self,
@@ -48,24 +63,35 @@ where
         attrs: PayloadAttrs,
     ) -> Result<PayloadId, BridgeError> {
         let parent_b256 = B256::from(parent.0);
-        let parent_number = self
+
+        let parent_sealed = self
             .provider
-            .block_number(parent_b256)
-            .map_err(|e| BridgeError::Internal(eyre::eyre!("provder error: {e}")))?
+            .sealed_header_by_hash(parent_b256)
+            .map_err(|e| BridgeError::Internal(eyre::eyre!("provider error: {e}")))?
             .ok_or_else(|| {
-                BridgeError::Rejected(format!("provider has no block with hash {parent_b256}"))
+                BridgeError::Rejected(format!("provider has not block with hash {parent_b256}"))
             })?;
+        let parent_header = parent_sealed.header();
 
         let mut s = self.state.lock().expect("state mutex poisoned");
         let id = s.next_payload_id;
         s.next_payload_id += 1;
 
+        let our_timestamp = attrs.timestamp.max(parent_header.timestamp + 1);
+
+        let next_base_fee = self
+            .chain_spec
+            .next_block_base_fee(parent_header, our_timestamp);
+
         let header = Header {
             parent_hash: parent_b256,
-            number: parent_number + 1,
-            timestamp: attrs.timestamp,
+            number: parent_header.number + 1,
+            timestamp: our_timestamp,
             beneficiary: Address::from(attrs.fee_recipient),
             mix_hash: B256::from(attrs.prev_randao),
+            gas_limit: parent_header.gas_limit,
+            difficulty: alloy_primitives::U256::ZERO,
+            base_fee_per_gas: next_base_fee,
             ..Default::default()
         };
         let hash = header.hash_slow();
@@ -89,8 +115,38 @@ where
         })
     }
 
-    async fn validate_payload(&self, _block: &ExecutedBlock) -> Result<PayloadStatus, BridgeError> {
-        Ok(PayloadStatus::Valid)
+    async fn validate_payload(&self, block: &ExecutedBlock) -> Result<PayloadStatus, BridgeError> {
+        let block_hash = B256::from(block.hash.0);
+        let parent_hash = B256::from(block.parent_hash.0);
+
+        let header = {
+            let s = self.state.lock().expect("state mutex poisoned");
+            s.pending
+                .values()
+                .find(|(h, _)| block_hash == *h)
+                .map(|(_, h)| h.clone())
+                .or_else(|| s.chain.get(&block_hash).cloned())
+        };
+        let Some(header) = header else {
+            return Ok(PayloadStatus::Invalid);
+        };
+
+        let Some(parent_sealed) = self
+            .provider
+            .sealed_header_by_hash(header.parent_hash)
+            .map_err(|e| BridgeError::Internal(eyre::eyre!("provider error: {e}")))?
+        else {
+            return Ok(PayloadStatus::Invalid);
+        };
+
+        let our_sealed = SealedHeader::new(header, block_hash);
+        match self
+            .validator
+            .validate_header_against_parent(&our_sealed, &parent_sealed)
+        {
+            Ok(()) => Ok(PayloadStatus::Valid),
+            Err(_) => Ok(PayloadStatus::Invalid),
+        }
     }
 
     async fn commit(&self, block_hash: BlockHash) -> Result<(), BridgeError> {
@@ -167,7 +223,7 @@ mod tests {
     async fn live_bridge_builds_on_real_genesis() {
         let runtime = Runtime::test();
         let chain_spec = dev_chain_spec();
-        let node_config = NodeConfig::test().dev().with_chain(chain_spec);
+        let node_config = NodeConfig::test().dev().with_chain(chain_spec.clone());
 
         let NodeHandle {
             node,
@@ -185,7 +241,7 @@ mod tests {
             .expect("provider call failed")
             .expect("provider has no block 0 (genesis)");
 
-        let bridge = LiveRethEvmBridge::new(node.provider.clone());
+        let bridge = LiveRethEvmBridge::new(node.provider.clone(), chain_spec.clone());
 
         let attrs = PayloadAttrs {
             timestamp: 1,
@@ -203,6 +259,24 @@ mod tests {
 
         assert_eq!(block.parent_hash, BlockHash(genesis_hash_b256.0));
         assert_eq!(block.number, 1);
+
+        let status = bridge
+            .validate_payload(&block)
+            .await
+            .expect("validate_payload failed");
+        assert_eq!(status, PayloadStatus::Valid);
+
+        let unknown_block = ExecutedBlock {
+            hash: BlockHash([0xddu8; 32]),
+            parent_hash: BlockHash(genesis_hash_b256.0),
+            number: 1,
+            state_root: [0u8; 32],
+        };
+        let status = bridge
+            .validate_payload(&unknown_block)
+            .await
+            .expect("validate_payload failed");
+        assert_eq!(status, PayloadStatus::Invalid);
 
         let fake_parent = BlockHash([0xeeu8; 32]);
         let err = bridge.build_payload(fake_parent, attrs).await.unwrap_err();

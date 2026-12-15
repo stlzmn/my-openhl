@@ -19,12 +19,16 @@ reth-storage-api = {workspace = true}
 reth-node-ethereum = {workspace = true, features = ["test-utils"]}
 reth-provider = { workspace = true }
 reth-node-core = { workspace = true }
+reth-ethereum-primitives = { workspace = true }
+reth-consensus = { workspace = true }
+reth-ethereum-consensus = { workspace = true }
+reth-primitives-traits = { workspace = true }
+reth-chainspec = { workspace = true }
 
 [dev-dependencies]
 tokio = {workspace = true}
 reth-node-builder = {workspace = true, features = ["test-utils"]}
 reth-tasks = { workspace = true }
-reth-chainspec = { workspace = true }
 alloy-genesis = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
