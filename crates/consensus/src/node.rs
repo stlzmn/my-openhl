@@ -1,6 +1,6 @@
 //! Node trait implementation - describes our chain to Malachite's engine
-//! and provides the ['OpenHlNode::start'] entry point that calls
-//! 'malachitebft_app_channel::start_engine' to spawn the actor system.
+//! and provides the [`OpenHlNode::start`] entry point that calls
+//! `malachitebft_app_channel::start_engine` to spawn the actor system.
 //!
 use std::path::PathBuf;
 
@@ -87,7 +87,7 @@ impl std::fmt::Debug for OpenHlPrivateKeyFile {
     }
 }
 
-/// Handle returned by ['OpenHlNode::start']. Owns the engine actor system
+/// Handle returned by [`OpenHlNode::start`]. Owns the engine actor system
 /// and the channel handles for the (yet-to-be-implemented) app loop.
 pub struct OpenHlNodeHandle {
     engine: EngineHandle,

@@ -1,7 +1,7 @@
 //! Signing provider implementation - the trait the Malachite engine plugs in.
 //!
 //! Holds our private key as state; deleagtes the actual signing to
-//! ['crate::signing']'s canonical encoding so the wire format and the
+//! [`crate::signing`]'s canonical encoding so the wire format and the
 //! engine interface stay consistent.
 //!
 

@@ -1,5 +1,5 @@
-//! Stub Codec<T> impl so 'OpenHLCoded' satisfies 'WalCodec', 'ConsensusCodec'.
-//! and 'SyncCodec' via Malachite's blanket impls.
+//! Stub Codec<T> impl so `OpenHLCoded` satisfies `WalCodec`, `ConsensusCodec`.
+//! and `SyncCodec` via Malachite's blanket impls.
 //!
 
 use bytes::Bytes;
@@ -13,10 +13,7 @@ use informalsystems_malachitebft_app::{
 use informalsystems_malachitebft_core_consensus::{LivenessMsg, ProposedValue, SignedConsensusMsg};
 use thiserror::Error;
 
-use crate::{
-    OpenHlContext,
-    types::{OpenHlProposal, OpenHlProposalPart},
-};
+use crate::{OpenHlContext, types::OpenHlProposalPart};
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct OpenHlCodec;

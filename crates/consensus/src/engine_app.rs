@@ -1,5 +1,5 @@
-//! Engine app loop - consumes 'AppMsg' from the Malachite engine and routes
-//! every consensus-relevant event through a ['ConsensusBridge'].
+//! Engine app loop - consumes `AppMsg` from the Malachite engine and routes
+//! every consensus-relevant event through a [`ConsensusBridge`].
 //!
 
 use std::sync::Arc;

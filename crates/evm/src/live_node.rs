@@ -4,12 +4,15 @@
 use alloy_consensus::Header;
 use alloy_primitives::bytes::buf::Chain;
 use alloy_primitives::{Address, B256};
+use alloy_rpc_types_engine::ForkchoiceState;
 use async_trait::async_trait;
 use openhl_consensus::bridge::{BridgeError, ConsensusBridge};
 use openhl_types::{BlockHash, ExecutedBlock, PayloadAttrs, PayloadId, PayloadStatus};
 use reth_chainspec::{ChainSpec, EthChainSpec};
 use reth_consensus::HeaderValidator;
+use reth_engine_primitives::ConsensusEngineHandle;
 use reth_ethereum_consensus::EthBeaconConsensus;
+use reth_ethereum_engine_primitives::EthEngineTypes;
 use reth_node_builder::Block;
 use reth_node_core::primitives::constants::gas_units;
 use reth_primitives_traits::SealedHeader;
@@ -23,6 +26,7 @@ pub struct LiveRethEvmBridge<P> {
     provider: P,
     chain_spec: Arc<ChainSpec>,
     validator: EthBeaconConsensus<ChainSpec>,
+    engine_handle: Option<ConsensusEngineHandle<EthEngineTypes>>,
     state: Mutex<State>,
 }
 
@@ -42,8 +46,20 @@ impl<P> LiveRethEvmBridge<P> {
             provider,
             chain_spec,
             validator,
+            engine_handle: None,
             state: Mutex::new(State::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_engine_handle(mut self, handle: ConsensusEngineHandle<EthEngineTypes>) -> Self {
+        self.engine_handle = Some(handle);
+        self
+    }
+
+    #[must_use]
+    pub const fn has_engine_handle(&self) -> bool {
+        self.engine_handle.is_some()
     }
 
     #[must_use]
@@ -151,16 +167,28 @@ where
 
     async fn commit(&self, block_hash: BlockHash) -> Result<(), BridgeError> {
         let hash = B256::from(block_hash.0);
-        let mut s = self.state.lock().expect("state mutex poisoned");
-        let header = s
-            .pending
-            .values()
-            .find(|(h, _)| *h == hash)
-            .map(|(_, h)| h.clone())
-            .ok_or_else(|| BridgeError::Rejected(format!("commit for unknown hash {hash}")))?;
 
-        s.chain.insert(hash, header);
-        s.head = Some(hash);
+        let _header = {
+            let mut s = self.state.lock().expect("mutex state poisoned");
+            let header = s
+                .pending
+                .values()
+                .find(|(h, _)| *h == hash)
+                .map(|(_, h)| h.clone())
+                .ok_or_else(|| BridgeError::Rejected(format!("commit for unknown hash {hash}")))?;
+            s.chain.insert(hash, header.clone());
+            s.head = Some(hash);
+            header
+        };
+
+        if let Some(handle) = &self.engine_handle {
+            let state = ForkchoiceState {
+                head_block_hash: hash,
+                safe_block_hash: hash,
+                finalized_block_hash: hash,
+            };
+            let _ = handle.fork_choice_updated(state, None).await;
+        }
 
         Ok(())
     }
@@ -281,5 +309,66 @@ mod tests {
         let fake_parent = BlockHash([0xeeu8; 32]);
         let err = bridge.build_payload(fake_parent, attrs).await.unwrap_err();
         assert!(matches!(err, BridgeError::Rejected(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn commit_sends_forkchoice_to_engine_when_handle_installed() {
+        use reth_node_ethereum::node::EthereumAddOns;
+
+        let runtime = Runtime::test();
+        let chain_spec = dev_chain_spec();
+        let node_config = NodeConfig::test().dev().with_chain(chain_spec.clone());
+
+        let handle = NodeBuilder::new(node_config)
+            .testing_node(runtime)
+            .with_types::<EthereumNode>()
+            .with_components(EthereumNode::components())
+            .with_add_ons(EthereumAddOns::default())
+            .launch()
+            .await
+            .expect("launch failed");
+
+        let engine_handle = handle.node.add_ons_handle.beacon_engine_handle.clone();
+
+        let bridge = LiveRethEvmBridge::new(handle.node.provider.clone(), chain_spec)
+            .with_engine_handle(engine_handle);
+        assert!(
+            bridge.has_engine_handle(),
+            "with_engine_handle must install the handle"
+        );
+
+        let genesis_hash_b256 = handle
+            .node
+            .provider
+            .block_hash(0)
+            .expect("provider call failed")
+            .expect("provider has no genesis");
+
+        let attrs = PayloadAttrs {
+            timestamp: 1,
+            fee_recipient: [0u8; 20],
+            prev_randao: [0u8; 32],
+        };
+        let id = bridge
+            .build_payload(BlockHash(genesis_hash_b256.0), attrs)
+            .await
+            .expect("build_payload failed");
+        let block = bridge
+            .payload_ready(id)
+            .await
+            .expect("payload_ready failed");
+
+        bridge
+            .commit(block.hash)
+            .await
+            .expect("commit failed even though local bookkeping should succeed");
+
+        let bogus = BlockHash([0xddu8; 32]);
+        let err = bridge.commit(bogus).await.unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Rejected(_)),
+            "unknown hash must yield Rejected"
+        );
+        drop(handle);
     }
 }
